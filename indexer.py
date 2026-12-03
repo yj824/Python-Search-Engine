@@ -1,4 +1,9 @@
+"""Build an inverted index from a directory of saved web pages."""
+
+import argparse
 import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import json
 import re
 import pickle
@@ -148,8 +153,9 @@ def build_index(base_dir: str):
 
     seen_urls = set()
 
-    for root, _, files in os.walk(base_dir):
-        for fn in files:
+    for root, directories, files in os.walk(base_dir):
+        directories.sort()
+        for fn in sorted(files):
             if not fn.endswith(".json"):
                 continue
 
@@ -159,25 +165,29 @@ def build_index(base_dir: str):
                 with open(path, "r", encoding="utf-8") as f:
                     obj = json.load(f)
 
-                url = normalize_url(obj.get("url", ""))
-                html = obj.get("content", "")
+                if not isinstance(obj, dict) or not isinstance(obj.get("url"), str):
+                    skipped += 1
+                    continue
 
-                if not url or not html:
+                url = normalize_url(obj["url"].strip())
+                html = obj.get("content")
+
+                if not url or not isinstance(html, str) or not html.strip():
                     skipped += 1
                     continue
 
                 if url in seen_urls:
                     skipped += 1
                     continue
-                seen_urls.add(url)
 
                 features = extract_document_features(html, url, stemmer)
                 weighted_tf = features["weighted_tf"]
 
-                if not weighted_tf:
+                if not weighted_tf or not features["doc_length"]:
                     skipped += 1
                     continue
 
+                seen_urls.add(url)
                 doc_id += 1
                 doc_map[doc_id] = url
 
@@ -203,33 +213,54 @@ def build_index(base_dir: str):
                 if processed % 200 == 0:
                     print(f"Processed {processed} docs... unique terms so far: {len(term_to_id)}")
 
-            except Exception as e:
+            except (OSError, ValueError) as e:
                 skipped += 1
                 print(f"Skipped {path}: {e}")
 
     return term_to_id, dict(postings), doc_map, doc_stats, processed, skipped
 
 
+def write_demo(directory):
+    """Create five synthetic pages, including an exact copy on a second URL."""
+    guide = "<title>Data Quality</title><h1>Data quality checks</h1><p>Detect missing values and duplicate records.</p>"
+    pages = {
+        "data-quality": guide,
+        "mirror": guide,
+        "pipelines": "<title>Reliable pipelines</title><p>Use data validation to monitor quality before reporting.</p>",
+        "forecasts": "<title>Revenue forecasting</title><p>Compare weekly revenue with a rolling forecast.</p>",
+        "metrics": "<title>Customer retention</title><p>Measure churn by signup cohort.</p>",
+    }
+    for slug, html in pages.items():
+        page = {"url": f"https://example.org/{slug}", "content": html}
+        (Path(directory) / f"{slug}.json").write_text(json.dumps(page), encoding="utf-8")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("directory", nargs="?", type=Path, help="Directory of JSON pages")
+    source.add_argument("--demo", action="store_true", help="Use five built-in sample pages")
+    parser.add_argument("--output", type=Path, default=Path("index"), help="Index directory")
+    args = parser.parse_args()
+    if args.demo:
+        with TemporaryDirectory() as directory:
+            write_demo(directory)
+            result = build_index(directory)
+    else:
+        if not args.directory.is_dir():
+            parser.error(f"Input directory does not exist: {args.directory}")
+        result = build_index(args.directory)
+
+    vocab, postings, documents, stats, processed, skipped = result
+    if not processed:
+        parser.error(f"No valid pages found ({skipped} skipped). No index was written.")
+    args.output.mkdir(parents=True, exist_ok=True)
+    save_pickle(vocab, args.output / "vocab.pkl")
+    save_pickle(postings, args.output / "postings.pkl")
+    save_pickle(documents, args.output / "doc_map.pkl")
+    save_pickle(stats, args.output / "doc_stats.pkl")
+    print(f"Indexed {processed} pages | {len(vocab)} terms | {skipped} skipped")
+
+
 if __name__ == "__main__":
-    BASE_DIR = "ANALYST"
-
-    OUT_VOCAB = "vocab.pkl"
-    OUT_POSTINGS = "postings.pkl"
-    OUT_DOCMAP = "doc_map.pkl"
-    OUT_DOCSTATS = "doc_stats.pkl"
-
-    term_to_id, postings, doc_map, doc_stats, processed, skipped = build_index(BASE_DIR)
-
-    save_pickle(term_to_id, OUT_VOCAB)
-    save_pickle(postings, OUT_POSTINGS)
-    save_pickle(doc_map, OUT_DOCMAP)
-    save_pickle(doc_stats, OUT_DOCSTATS)
-
-    print("=== DONE ===")
-    print("Indexed documents:", processed)
-    print("Skipped files:", skipped)
-    print("Unique tokens:", len(term_to_id))
-    print("Vocab file:", OUT_VOCAB)
-    print("Postings file:", OUT_POSTINGS)
-    print("Doc map file:", OUT_DOCMAP)
-    print("Doc stats file:", OUT_DOCSTATS)
+    main()
